@@ -1,0 +1,68 @@
+name: Extract FreshTomato firmware for static review
+
+on:
+  push:
+    branches:
+      - analysis/extract-freshtomato
+    paths:
+      - .github/workflows/extract-freshtomato.yml
+      - FreshTometo.trx
+
+permissions:
+  contents: read
+
+jobs:
+  extract:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout firmware
+        uses: actions/checkout@v4
+
+      - name: Install read-only extraction tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y squashfs-tools file
+
+      - name: Extract SquashFS without executing firmware
+        run: |
+          set -euo pipefail
+          mkdir -p work/root work/review/www work/review/scripts work/review/reports
+          unsquashfs -s -o 1699976 FreshTometo.trx | tee work/review/reports/squashfs-superblock.txt
+          unsquashfs -no-progress -o 1699976 -d work/root FreshTometo.trx
+
+      - name: Collect web interface and relevant control scripts
+        run: |
+          set -euo pipefail
+          if [ -d work/root/www ]; then
+            cp -a work/root/www/. work/review/www/
+          fi
+          find work/root -type f -printf '%P\t%s bytes\n' | sort > work/review/reports/file-inventory.tsv
+          find work/root/etc work/root/usr/sbin work/root/sbin work/root/usr/bin work/root/bin -type f -size -2M 2>/dev/null -print0 |
+          while IFS= read -r -d '' f; do
+            if file "$f" | grep -Eqi 'text|script|HTML|XML|JavaScript|JSON'; then
+              if grep -IqlE 'nvram|wl[0-9]|pppoe|wireless|wlconf|tomato|httpd|cgi-bin|wl_.*(ssid|security|key)' "$f"; then
+                rel="${f#work/root/}"
+                mkdir -p "work/review/scripts/$(dirname "$rel")"
+                cp "$f" "work/review/scripts/$rel"
+              fi
+            fi
+          done
+          {
+            echo "Firmware: FreshTometo.trx"
+            echo "Extraction offset: 1699976"
+            echo "SHA256:"
+            sha256sum FreshTometo.trx
+            echo
+            echo "Candidate control files:"
+            find work/review/www work/review/scripts -type f -printf '%P\t%s bytes\n' | sort
+          } > work/review/reports/summary.txt
+          (cd work/review && zip -qr ../freshtomato-review.zip .)
+
+      - name: Upload extracted review material
+        uses: actions/upload-artifact@v4
+        with:
+          name: freshtomato-review
+          path: work/freshtomato-review.zip
+          if-no-files-found: error
+          retention-days: 7
